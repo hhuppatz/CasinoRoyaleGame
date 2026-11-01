@@ -59,6 +59,9 @@ void network_system::handle_packet(HSteamNetConnection conn, const void *data,
     case PacketType::EntityInitPacket:
         handle_entity_init(data, size);
         break;
+    case PacketType::EntityDestroy:
+        handle_entity_destroy(data, size);
+        break;
     case PacketType::ComponentBatchUpdate:
         handle_component_batch_update(data, size);
         break;
@@ -252,6 +255,20 @@ void network_system::send_entity_init(entity ent) {
 
 }
 
+void network_system::send_entity_destroy(entity ent) {
+    EntityDestroyPacket packet;
+    packet.header.type = PacketType::EntityDestroy;
+    packet.header.sequence_number = 0;
+    packet.network_id = g_conductor.get_component<network>(ent).id;
+
+    // Send to server (or broadcast if host)
+    if (NetworkManager::Get().IsHost()) {
+        NetworkManager::Get().BroadcastPacket(&packet, sizeof(packet));
+    } else {
+        NetworkManager::Get().SendPacketToServer(&packet, sizeof(packet));
+    }
+}
+
 void network_system::send_all_entities_to_client(HSteamNetConnection conn) {
     for (auto const &ent : entities) {
         auto &net = g_conductor.get_component<network>(ent);
@@ -367,6 +384,23 @@ void network_system::transfer_ownership(entity ent, uint32_t newOwnerPlayerId) {
 
 }
 
+void network_system::handle_client_disconnected(HSteamNetConnection conn) {
+    for (auto it = m_idOwners.begin(); it != m_idOwners.end();) {
+        if (it->second != conn) {
+            ++it;
+            continue;
+        }
+        entity ent = NetworkManager::Get().GetEntityByNetworkId(it->first);
+        if (ent != 0) {
+            send_entity_destroy(ent);
+            g_conductor.destroy_entity(ent);
+            std::cout << "Destroyed networked entity with ID " << it->first
+                      << " (owner left)" << std::endl;
+        }
+        it = m_idOwners.erase(it);
+    }
+}
+
 // Packet Handlers
 void network_system::handle_reserve_id_request(HSteamNetConnection conn,
                                                const void *data, size_t size) {
@@ -378,6 +412,7 @@ void network_system::handle_reserve_id_request(HSteamNetConnection conn,
 
     // Allocate a new network ID
     uint32_t newId = NetworkManager::Get().AllocateNetworkId();
+    m_idOwners[newId] = conn;
 
     // Broadcast to all clients that this ID is reserved
     NetworkIDReservedPacket reservedPacket;
@@ -537,6 +572,25 @@ void network_system::handle_entity_init(const void *data, size_t size) {
     }
 
     std::cout << "Created networked entity with ID " << header->network_id << std::endl;
+
+    // If we're the host, forward this to other clients
+    if (NetworkManager::Get().IsHost()) {
+        NetworkManager::Get().BroadcastPacket(data, size);
+    }
+}
+
+void network_system::handle_entity_destroy(const void *data, size_t size) {
+    if (size < sizeof(EntityDestroyPacket))
+        return;
+
+    const EntityDestroyPacket *packet =
+        static_cast<const EntityDestroyPacket *>(data);
+
+    entity ent = NetworkManager::Get().GetEntityByNetworkId(packet->network_id);
+    if (ent != 0) {
+        g_conductor.destroy_entity(ent);
+        std::cout << "Destroyed networked entity with ID " << packet->network_id << std::endl;
+    }
 
     // If we're the host, forward this to other clients
     if (NetworkManager::Get().IsHost()) {

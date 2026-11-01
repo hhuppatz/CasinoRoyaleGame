@@ -8,7 +8,7 @@ defaults:
 
 jobs:
   build:
-    name: ${{ matrix.platform.name }} ${{ matrix.config.name }}
+    name: ${{ matrix.platform.name }}
     runs-on: ${{ matrix.platform.os }}
 
     strategy:
@@ -18,10 +18,9 @@ jobs:
         - { name: Windows VS2022, os: windows-2022  }
         - { name: Linux GCC,      os: ubuntu-latest }
         - { name: Linux Clang,    os: ubuntu-latest, flags: -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ }
-        - { name: macOS,          os: macos-latest  }
-        config:
-        - { name: Shared, flags: -DBUILD_SHARED_LIBS=TRUE }
-        - { name: Static, flags: -DBUILD_SHARED_LIBS=FALSE }
+
+    env:
+      VCPKG_BINARY_SOURCES: clear;files,${{ github.workspace }}/vcpkg-cache,readwrite
 
     steps:
     - name: Install Linux Dependencies
@@ -31,8 +30,16 @@ jobs:
     - name: Checkout
       uses: actions/checkout@v4
 
+    - name: Cache vcpkg packages
+      uses: actions/cache@v4
+      with:
+        path: vcpkg-cache
+        key: vcpkg-${{ matrix.platform.name }}-${{ hashFiles('vcpkg.json', 'vcpkg-configuration.json') }}
+
     - name: Configure
-      run: cmake -B build ${{matrix.platform.flags}} ${{matrix.config.flags}}
+      run: |
+        mkdir -p vcpkg-cache
+        cmake -B build -DCMAKE_TOOLCHAIN_FILE="$VCPKG_INSTALLATION_ROOT/scripts/buildsystems/vcpkg.cmake" ${{matrix.platform.flags}}
 
     - name: Build
       run: cmake --build build --config Release

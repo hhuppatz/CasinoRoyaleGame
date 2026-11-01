@@ -3,7 +3,7 @@ CompileFlags:
     - -std=c++17
     - -DSFML_STATIC
     - -DNOMINMAX
-  CompilationDatabase: .
+  CompilationDatabase: build
   Remove:
     - -fno-keep-inline-dllexport
     - -fvisibility=hidden

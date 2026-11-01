@@ -157,7 +157,10 @@ void register_signatures() {
 // Forward declaration for component serialization initialization
 void InitializeComponentSerializers();
 
-int main() {
+int main(int argc, char *argv[]) {
+    // "--host" or "--join" picks that menu option on the first frame
+    std::string menu_choice = argc > 1 ? argv[1] : "";
+
     NetworkManager::Get().Init(); // Init networking
 
     g_conductor.init(); // Must be called before using conductor
@@ -186,6 +189,10 @@ int main() {
         [&network_system1](HSteamNetConnection conn, const void *data,
                            size_t size) {
             network_system1->handle_packet(conn, data, size);
+        });
+    NetworkManager::Get().SetClientDisconnectedCallback(
+        [&network_system1](HSteamNetConnection conn) {
+            network_system1->handle_client_disconnected(conn);
         });
 
     // Camera view (independent of player entity existence)
@@ -321,7 +328,8 @@ int main() {
         case GameState::Menu:
             window.draw(menu_text);
 
-            if (h_is_pressed) {
+            if (h_is_pressed || menu_choice == "--host") {
+                menu_choice.clear();
                 if (NetworkManager::Get().StartHost(27020)) {
                     current_state = GameState::Playing;
                     std::cout << "Hosting on port 27020" << std::endl;
@@ -382,7 +390,8 @@ int main() {
                     network_system1->send_entity_init(player_entity);
                     std::cout << "Host player created!" << std::endl;
                 }
-            } else if (j_is_pressed) {
+            } else if (j_is_pressed || menu_choice == "--join") {
+                menu_choice.clear();
                 if (NetworkManager::Get().Connect("127.0.0.1:27020")) {
                     current_state = GameState::Playing;
                     std::cout << "Joining localhost..." << std::endl;
@@ -396,6 +405,14 @@ int main() {
 
         case GameState::Playing:
             // PLAYING STATE
+
+            // A failed connection attempt closes the handle, so go back to the menu
+            if (awaiting_player_network_id && !NetworkManager::Get().HasConnection()) {
+                std::cout << "Could not reach the host" << std::endl;
+                awaiting_player_network_id = false;
+                current_state = GameState::Menu;
+                break;
+            }
 
             // Check if we're waiting for network ID grant and create player
             // when granted
@@ -584,7 +601,7 @@ int main() {
             physics_system1->update(dt); // Simulate physics and forces
 
             item_system1->update(dt);
-            inventory_system1->attempt_pickups(*item_system1);
+            inventory_system1->attempt_pickups(*item_system1, *network_system1);
 
             collision_detection_system1->update(
                 *jump_system1); // Run collision detection and resolve

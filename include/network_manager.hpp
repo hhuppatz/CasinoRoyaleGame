@@ -33,6 +33,9 @@ public:
 
   bool IsHost() const { return m_isHost; }
   bool IsConnected() const { return m_connected; }
+  bool HasConnection() const {
+    return m_hConnection != k_HSteamNetConnection_Invalid;
+  }
   uint32_t GetLocalPlayerId() const { return m_localPlayerId; }
 
   // Network ID management
@@ -49,6 +52,10 @@ public:
       std::function<void(HSteamNetConnection, const void *, size_t)>;
   void SetPacketCallback(PacketReceivedCallback callback) {
     m_packetCallback = callback;
+  }
+  using ClientDisconnectedCallback = std::function<void(HSteamNetConnection)>;
+  void SetClientDisconnectedCallback(ClientDisconnectedCallback callback) {
+    m_clientDisconnectedCallback = callback;
   }
 
 private:
@@ -78,6 +85,7 @@ private:
   uint32_t m_localPlayerId = 0;
 
   PacketReceivedCallback m_packetCallback;
+  ClientDisconnectedCallback m_clientDisconnectedCallback;
 
   // Network ID management
   uint32_t m_nextNetworkId = 1; // Start from 1, 0 is invalid

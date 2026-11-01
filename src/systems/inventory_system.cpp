@@ -1,7 +1,9 @@
 #include "systems/inventory_system.hpp"
 #include "components/rigidbody.hpp"
 #include "systems/item_system.hpp"
+#include "systems/network_system.hpp"
 #include "components/inventory.hpp"
+#include "components/network.hpp"
 #include <SFML/Graphics/Rect.hpp>
 #include <SFML/Graphics/RenderWindow.hpp>
 #include <cstddef>
@@ -10,10 +12,14 @@
 #include "components/entity_state.hpp"
 #include "components/item.hpp"
 
-void inventory_system::attempt_pickups(item_system& item_sys) {
+void inventory_system::attempt_pickups(item_system& item_sys, network_system& network_sys) {
     for (auto ent : entities) {
         auto& entity_state_comp = g_conductor.get_component<entity_state>(ent);
         if (!entity_state_comp.is_active) {
+            continue;
+        }
+        // Each machine picks up for its own players only and tells the others
+        if (g_conductor.has_component<network>(ent) && !g_conductor.get_component<network>(ent).is_local) {
             continue;
         }
         auto& inventory_comp = g_conductor.get_component<inventory>(ent);
@@ -33,6 +39,9 @@ void inventory_system::attempt_pickups(item_system& item_sys) {
             
             if (g_conductor.get_component<item>(collision).is_coin) {
                 inventory_comp.coins++;
+                if (g_conductor.has_component<network>(collision)) {
+                    network_sys.send_entity_destroy(collision);
+                }
                 g_conductor.destroy_entity(collision); // Now coin is stored as int in inventory, can remove from game worldcompletely
             } else {
                 inventory_comp.items.push_back(collision); // Add item entity to inventory
@@ -44,8 +53,11 @@ void inventory_system::attempt_pickups(item_system& item_sys) {
 
 void inventory_system::drop(item_system& item_sys, entity ent, int slot) {
     auto& inventory_comp = g_conductor.get_component<inventory>(ent);
+    if (slot < 0 || slot >= static_cast<int>(inventory_comp.items.size())) {
+        return; // Nothing in that slot
+    }
     auto& rigidbody_comp = g_conductor.get_component<rigidbody>(ent);
-    auto& item_entity = inventory_comp.items[slot];
+    entity item_entity = inventory_comp.items[slot];
     inventory_comp.items.erase(inventory_comp.items.begin() + slot); // Remove item entity from inventory
     item_sys.drop(item_entity, rigidbody_comp.Hitbox.getGeometricCenter().x, rigidbody_comp.Hitbox.getGeometricCenter().y, 0, 500); // Drop item entity with a velocity of 0, 500
 }

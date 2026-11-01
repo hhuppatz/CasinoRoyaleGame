@@ -13,7 +13,8 @@ enum class PacketType : uint8_t {
   NetworkIDGranted,
   EntityInitPacket,
   ComponentBatchUpdate,
-  OwnershipTransferPacket
+  OwnershipTransferPacket,
+  EntityDestroy
 };
 
 #pragma pack(push, 1)
@@ -103,6 +104,12 @@ struct OwnershipTransferPacketData {
   PacketHeader header;
   uint32_t network_id;
   uint32_t new_owner_player_id;
+};
+
+// Entity Destroy Packet
+struct EntityDestroyPacket {
+  PacketHeader header;
+  uint32_t network_id;
 };
 
 #pragma pack(pop)

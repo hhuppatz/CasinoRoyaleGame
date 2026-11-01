@@ -62,7 +62,6 @@ void NetworkManager::OnConnectionStatusChanged(
             // Locate the client.  Note that it should have been found, because
             // this is the only path through which the connection could have
             // been accepted!
-            // FIXME: Handle disconnection
             std::cout << "Connection closed/problem." << std::endl;
         } else {
             assert(pInfo->m_eOldState ==
@@ -88,9 +87,14 @@ void NetworkManager::OnConnectionStatusChanged(
             m_connected = false;
         }
 
-        // Remove from client map if host
+        // Remove from client map if host, then drop what that client owned
         if (m_isHost) {
             m_clientConnections.erase(pInfo->m_hConn);
+            if (pInfo->m_eOldState ==
+                    k_ESteamNetworkingConnectionState_Connected &&
+                m_clientDisconnectedCallback) {
+                m_clientDisconnectedCallback(pInfo->m_hConn);
+            }
         }
 
         break;

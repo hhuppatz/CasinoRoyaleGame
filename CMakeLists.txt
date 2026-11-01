@@ -1,6 +1,8 @@
 cmake_minimum_required(VERSION 3.28)
-set(CMAKE_TOOLCHAIN_FILE "C:/vcpkg/scripts/buildsystems/vcpkg.cmake" CACHE STRING "")
-project(CasinoRoyale LANGUAGES CXX)
+if(DEFINED ENV{VCPKG_ROOT} AND NOT DEFINED CMAKE_TOOLCHAIN_FILE)
+    set(CMAKE_TOOLCHAIN_FILE "$ENV{VCPKG_ROOT}/scripts/buildsystems/vcpkg.cmake" CACHE STRING "")
+endif()
+project(CasinoRoyale LANGUAGES C CXX)
 
 set(CMAKE_RUNTIME_OUTPUT_DIRECTORY ${CMAKE_BINARY_DIR}/bin)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
@@ -21,12 +23,11 @@ FetchContent_MakeAvailable(SFML)
 # Packages from VCPKG (manifest mode)
 # ----------------------------
 find_package(GameNetworkingSockets CONFIG REQUIRED)
-find_package(OpenSSL CONFIG REQUIRED)
 
 # ----------------------------
 # Executable
 # ----------------------------
-add_executable(CasinoRoyale 
+add_executable(CasinoRoyale
     src/main.cpp
     src/conductor.cpp
     src/i_component_array.cpp
@@ -60,16 +61,19 @@ target_link_libraries(CasinoRoyale
     PRIVATE
         SFML::Graphics
         GameNetworkingSockets::GameNetworkingSockets
-        OpenSSL::SSL
-        OpenSSL::Crypto
 )
 
-target_include_directories(CasinoRoyale
-    PRIVATE
-        ${SFML_INCLUDE_DIRS}
-        ${GameNetworkingSockets_INCLUDE_DIRS}
-        ${OpenSSL_INCLUDE_DIRS}
-)
+# vcpkg only copies dependency DLLs next to the exe for MSVC triplets, so on
+# MinGW copy them, and the compiler's own runtime, ourselves
+if(MINGW AND DEFINED VCPKG_INSTALLED_DIR)
+    cmake_path(GET CMAKE_CXX_COMPILER PARENT_PATH mingw_bin)
+    file(GLOB mingw_runtime "${mingw_bin}/libstdc++-6.dll" "${mingw_bin}/libgcc_s_seh-1.dll" "${mingw_bin}/libwinpthread-1.dll")
+    add_custom_command(TARGET CasinoRoyale POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_directory
+            "${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}$<$<CONFIG:Debug>:/debug>/bin"
+            $<TARGET_FILE_DIR:CasinoRoyale>
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different ${mingw_runtime} $<TARGET_FILE_DIR:CasinoRoyale>)
+endif()
 
 # ----------------------------
 # Run target

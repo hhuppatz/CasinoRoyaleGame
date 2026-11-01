@@ -1,5 +1,7 @@
 #include "systems/collision_detection_system.hpp"
 #include "components/entity_state.hpp"
+#include "components/inventory.hpp"
+#include "components/item.hpp"
 #include "components/rigidbody.hpp"
 #include "components/transform.hpp"
 #include "help_functions.hpp"
@@ -8,6 +10,22 @@
 #include <algorithm>
 #include <cmath>
 #include <iostream>
+#include <limits>
+#include <utility>
+
+// When two boxes start and stop overlapping on one axis, as fractions of the
+// frame. offset is box 1's position minus box 2's at their last positions and
+// move is how much the offset changed this frame; the boxes overlap while the
+// offset is between -size1 and size2
+static std::pair<float, float> overlap_window(float offset, float move, float size1, float size2) {
+    constexpr float inf = std::numeric_limits<float>::infinity();
+    if (move == 0.0f) {
+        return offset > -size1 && offset < size2 ? std::pair{-inf, inf} : std::pair{inf, -inf};
+    }
+    float start = (-size1 - offset) / move;
+    float end = (size2 - offset) / move;
+    return {std::min(start, end), std::max(start, end)};
+}
 
 void collision_detection_system::update(jump_system &jump_system) {
     // First pass: Update hitboxes to align with current transform
@@ -29,8 +47,23 @@ void collision_detection_system::update(jump_system &jump_system) {
         rigidbody_comp.Hitbox.setSize({actualWidth, actualHeight});
     }
 
+    // Moves an entity along one axis (0 is x, 1 is y) out of a contact and
+    // stops its movement into the contact
+    auto separate = [&jump_system](entity ent, transform &transform_comp, rigidbody &rigidbody_comp, int axis, float distance) {
+        transform_comp.position[axis] += distance;
+        rigidbody_comp.Hitbox.setPosition({transform_comp.position[0], transform_comp.position[1]});
+        if (axis == 0) {
+            rigidbody_comp.velocity[0] = 0.0f;
+        } else if (rigidbody_comp.velocity[1] * distance < 0.0f) {
+            // Pushed up while falling means it landed
+            if (rigidbody_comp.velocity[1] > 0.0f) {
+                jump_system.reset_jump(ent);
+            }
+            rigidbody_comp.velocity[1] = 0.0f;
+        }
+    };
+
     // Second pass: Collision detection and resolution
-    // Only check entities that have moved, or pairs where at least one has moved
     for (auto it1 = entities.begin(); it1 != entities.end(); ++it1) {
         auto &entity1 = *it1;
         auto &transform1 = g_conductor.get_component<transform>(entity1);
@@ -39,13 +72,6 @@ void collision_detection_system::update(jump_system &jump_system) {
         if (!entity_state_comp1.is_active || !rigidbody1.can_collide) {
             continue;
         }
-
-        // Check if entity1 has moved
-        float lastX1 = transform1.last_position[0];
-        float lastY1 = transform1.last_position[1];
-        float x1 = transform1.position[0];
-        float y1 = transform1.position[1];
-        bool entity1Moved = (x1 != lastX1 || y1 != lastY1);
 
         // Calculate actual size by multiplying base_size by scale
         float w1 = rigidbody1.base_size[0] * transform1.scale[0];
@@ -60,12 +86,26 @@ void collision_detection_system::update(jump_system &jump_system) {
                 continue;
             }
 
-            // Check if entity2 has moved
+            // Items pass through anything that can pick them up, so the
+            // inventory system sees the overlap instead of a resolved contact
+            if ((g_conductor.has_component<item>(entity1) && g_conductor.has_component<inventory>(entity2)) ||
+                (g_conductor.has_component<item>(entity2) && g_conductor.has_component<inventory>(entity1))) {
+                continue;
+            }
+
+            // Read positions per pair, since an earlier pair may have moved entity1
+            float lastX1 = transform1.last_position[0];
+            float lastY1 = transform1.last_position[1];
+            float x1 = transform1.position[0];
+            float y1 = transform1.position[1];
             float lastX2 = transform2.last_position[0];
             float lastY2 = transform2.last_position[1];
             float x2 = transform2.position[0];
             float y2 = transform2.position[1];
-            bool entity2Moved = (x2 != lastX2 || y2 != lastY2);
+            // Rounding can leave a resting entity slightly off its last
+            // position, so movement too small to see doesn't count
+            bool entity1Moved = std::fabs(x1 - lastX1) > 1e-3f || std::fabs(y1 - lastY1) > 1e-3f;
+            bool entity2Moved = std::fabs(x2 - lastX2) > 1e-3f || std::fabs(y2 - lastY2) > 1e-3f;
 
             // Skip collision check if neither entity has moved (both are stationary)
             if (!entity1Moved && !entity2Moved) {
@@ -76,305 +116,72 @@ void collision_detection_system::update(jump_system &jump_system) {
             float w2 = rigidbody2.base_size[0] * transform2.scale[0];
             float h2 = rigidbody2.base_size[1] * transform2.scale[1];
 
-            // Check if the two hitboxes intersect at current position
-            if (rectanglesIntersect(x1, y1, w1, h1, x2, y2, w2, h2)) {
-                // Check if they were colliding at last position
-                bool wasColliding = rectanglesIntersect(lastX1, lastY1, w1, h1, lastX2, lastY2, w2, h2);
+            // Test the whole frame's movement rather than where the entities
+            // ended up, so a fast mover that passes right through still collides
+            auto [enterX, exitX] = overlap_window(lastX1 - lastX2, (x1 - lastX1) - (x2 - lastX2), w1, w2);
+            auto [enterY, exitY] = overlap_window(lastY1 - lastY2, (y1 - lastY1) - (y2 - lastY2), h1, h2);
+            float enter = std::max(enterX, enterY);
+            bool wasColliding = enter < 0.0f;
+            // Skip pairs that never overlapped this frame, or that started
+            // overlapped and have since separated
+            if (wasColliding ? !rectanglesIntersect(x1, y1, w1, h1, x2, y2, w2, h2)
+                             : enter >= std::min({exitX, exitY, 1.0f})) {
+                continue;
+            }
 
+            // How far entity1 has to move up, down, left or right to clear entity2
+            float overlapTop = y1 + h1 - y2;
+            float overlapBottom = y2 + h2 - y1;
+            float overlapLeft = x1 + w1 - x2;
+            float overlapRight = x2 + w2 - x1;
+
+            // Pick the axis, and how far entity1 moves towards negative on it
+            // relative to entity2 (a negative push moves it the other way)
+            bool alongY;
+            float push;
+            if (wasColliding) {
+                // Already overlapping last frame, so take the shallowest way out
+                alongY = std::min(overlapTop, overlapBottom) <= std::min(overlapLeft, overlapRight);
+                push = alongY ? (overlapTop < overlapBottom ? overlapTop : -overlapBottom)
+                              : (overlapLeft < overlapRight ? overlapLeft : -overlapRight);
+            } else {
+                // Back out the way they came in, on the axis that met last. The
+                // shallowest way out is the far side once a mover is past halfway
+                alongY = enterY >= enterX;
+                push = alongY ? (lastY1 < lastY2 ? overlapTop : -overlapBottom)
+                              : (lastX1 < lastX2 ? overlapLeft : -overlapRight);
+            }
+
+            float totalMass = rigidbody1.Mass + rigidbody2.Mass;
+            if (totalMass <= 0.0f) {
+                continue;
+            }
+            float share1;
+            float share2;
+            if (!entity1Moved || !entity2Moved) {
+                // Only one moved, so it takes the whole push. Splitting by mass
+                // here would leave it resting slightly inside a still entity
+                share1 = entity1Moved ? 1.0f : 0.0f;
+                share2 = entity2Moved ? 1.0f : 0.0f;
+            } else {
+                // The lighter entity takes more of the push
+                share1 = rigidbody2.Mass / totalMass;
+                share2 = rigidbody1.Mass / totalMass;
                 if (!wasColliding) {
-                    // They weren't colliding before, so move them back towards last positions
-                    // Calculate movement vectors from last to current position
-                    float moveX1 = x1 - lastX1;
-                    float moveY1 = y1 - lastY1;
-                    float moveX2 = x2 - lastX2;
-                    float moveY2 = y2 - lastY2;
-
-                    // Calculate total movement magnitude for each entity
-                    float moveMag1 = std::sqrt(moveX1 * moveX1 + moveY1 * moveY1);
-                    float moveMag2 = std::sqrt(moveX2 * moveX2 + moveY2 * moveY2);
-
-                    // Calculate rectangle boundaries at current position
-                    float rect1Left = x1;
-                    float rect1Right = x1 + w1;
-                    float rect1Top = y1;
-                    float rect1Bottom = y1 + h1;
-
-                    float rect2Left = x2;
-                    float rect2Right = x2 + w2;
-                    float rect2Top = y2;
-                    float rect2Bottom = y2 + h2;
-
-                    // Calculate overlap
-                    float overlapLeft = rect1Right - rect2Left;
-                    float overlapRight = rect2Right - rect1Left;
-                    float overlapTop = rect1Bottom - rect2Top;
-                    float overlapBottom = rect2Bottom - rect1Top;
-
-                    // Find the minimum overlap (the axis of least penetration)
-                    float minOverlapX = std::min(overlapLeft, overlapRight);
-                    float minOverlapY = std::min(overlapTop, overlapBottom);
-
-                    float totalMass = rigidbody1.Mass + rigidbody2.Mass;
-                    if (totalMass > 0.0f) {
-                        float massRatio1 = rigidbody2.Mass / totalMass;
-                        float massRatio2 = rigidbody1.Mass / totalMass;
-
-                        // Prioritize vertical (Y-axis) collisions to prevent side clipping when falling
-                        if (minOverlapY > 0.0f && (minOverlapY <= minOverlapX || minOverlapX <= 0.0f)) {
-                            // Resolve collision on Y axis first
-                            // Only move entities that have moved
-                            float separation1 = 0.0f;
-                            float separation2 = 0.0f;
-
-                            if (entity1Moved && entity2Moved) {
-                                // Both moved, separate based on their movement direction
-                                float moveRatio1 = moveMag1 / (moveMag1 + moveMag2);
-                                float moveRatio2 = moveMag2 / (moveMag1 + moveMag2);
-
-                                if (overlapTop < overlapBottom) {
-                                    // entity1 is on top, push it up
-                                    separation1 = -minOverlapY * massRatio1 * moveRatio1;
-                                    separation2 = minOverlapY * massRatio2 * moveRatio2;
-                                } else {
-                                    // entity1 is on bottom, push it down
-                                    separation1 = minOverlapY * massRatio1 * moveRatio1;
-                                    separation2 = -minOverlapY * massRatio2 * moveRatio2;
-                                }
-                            } else if (entity1Moved) {
-                                // Only entity1 moved, push it back completely
-                                if (overlapTop < overlapBottom) {
-                                    separation1 = -minOverlapY;
-                                    // entity2 stays stationary, no separation
-                                } else {
-                                    separation1 = minOverlapY;
-                                    // entity2 stays stationary, no separation
-                                }
-                            } else if (entity2Moved) {
-                                // Only entity2 moved, push it back completely
-                                if (overlapTop < overlapBottom) {
-                                    // entity1 stays stationary, no separation
-                                    separation2 = minOverlapY;
-                                } else {
-                                    // entity1 stays stationary, no separation
-                                    separation2 = -minOverlapY;
-                                }
-                            }
-
-                            // Only apply separation to entities that have moved
-                            if (entity1Moved && separation1 != 0.0f) {
-                                transform1.position[1] += separation1;
-                                // Update hitbox positions
-                                rigidbody1.Hitbox.setPosition({transform1.position[0], transform1.position[1]});
-                                rigidbody1.Hitbox.setSize({rigidbody1.base_size[0] * transform1.scale[0], rigidbody1.base_size[1] * transform1.scale[1]});
-                                // Stop velocity only if collision is in the direction of movement
-                                // If moving up (negative velocity) and being pushed down (positive separation), reset
-                                // If moving down (positive velocity) and being pushed up (negative separation), reset
-                                if ((rigidbody1.velocity[1] < 0.0f && separation1 > 0.0f) ||
-                                    (rigidbody1.velocity[1] > 0.0f && separation1 < 0.0f)) {
-                                    // If landing (moving down and being pushed up), reset jump
-                                    if (rigidbody1.velocity[1] > 0.0f && separation1 < 0.0f) {
-                                        jump_system.reset_jump(entity1);
-                                    }
-                                    rigidbody1.velocity[1] = 0.0f;
-                                }
-                            }
-
-                            if (entity2Moved && separation2 != 0.0f) {
-                                transform2.position[1] += separation2;
-                                // Update hitbox positions
-                                rigidbody2.Hitbox.setPosition({transform2.position[0], transform2.position[1]});
-                                rigidbody2.Hitbox.setSize({rigidbody2.base_size[0] * transform2.scale[0], rigidbody2.base_size[1] * transform2.scale[1]});
-                                // Stop velocity only if collision is in the direction of movement
-                                // If moving up (negative velocity) and being pushed down (positive separation), reset
-                                // If moving down (positive velocity) and being pushed up (negative separation), reset
-                                if ((rigidbody2.velocity[1] < 0.0f && separation2 > 0.0f) ||
-                                    (rigidbody2.velocity[1] > 0.0f && separation2 < 0.0f)) {
-                                    // If landing (moving down and being pushed up), reset jump
-                                    if (rigidbody2.velocity[1] > 0.0f && separation2 < 0.0f) {
-                                        jump_system.reset_jump(entity2);
-                                    }
-                                    rigidbody2.velocity[1] = 0.0f;
-                                }
-                            }
-                        } else if (minOverlapX > 0.0f) {
-                            // Resolve collision on X axis (only if Y-axis wasn't resolved)
-                            // Only move entities that have moved
-                            float separation1 = 0.0f;
-                            float separation2 = 0.0f;
-
-                            if (entity1Moved && entity2Moved) {
-                                // Both moved, separate based on their movement direction
-                                float moveRatio1 = moveMag1 / (moveMag1 + moveMag2);
-                                float moveRatio2 = moveMag2 / (moveMag1 + moveMag2);
-
-                                if (overlapLeft < overlapRight) {
-                                    // entity1 is on the left, push it left
-                                    separation1 = -minOverlapX * massRatio1 * moveRatio1;
-                                    separation2 = minOverlapX * massRatio2 * moveRatio2;
-                                } else {
-                                    // entity1 is on the right, push it right
-                                    separation1 = minOverlapX * massRatio1 * moveRatio1;
-                                    separation2 = -minOverlapX * massRatio2 * moveRatio2;
-                                }
-                            } else if (entity1Moved) {
-                                // Only entity1 moved, push it back completely
-                                if (overlapLeft < overlapRight) {
-                                    separation1 = -minOverlapX;
-                                    // entity2 stays stationary, no separation
-                                } else {
-                                    separation1 = minOverlapX;
-                                    // entity2 stays stationary, no separation
-                                }
-                            } else if (entity2Moved) {
-                                // Only entity2 moved, push it back completely
-                                if (overlapLeft < overlapRight) {
-                                    // entity1 stays stationary, no separation
-                                    separation2 = minOverlapX;
-                                } else {
-                                    // entity1 stays stationary, no separation
-                                    separation2 = -minOverlapX;
-                                }
-                            }
-
-                            // Only apply separation to entities that have moved
-                            if (entity1Moved && separation1 != 0.0f) {
-                                transform1.position[0] += separation1;
-                                // Update hitbox positions
-                                rigidbody1.Hitbox.setPosition({transform1.position[0], transform1.position[1]});
-                                rigidbody1.Hitbox.setSize({rigidbody1.base_size[0] * transform1.scale[0], rigidbody1.base_size[1] * transform1.scale[1]});
-                                // Stop velocity in the collision direction
-                                rigidbody1.velocity[0] = 0.0f;
-                            }
-
-                            if (entity2Moved && separation2 != 0.0f) {
-                                transform2.position[0] += separation2;
-                                // Update hitbox positions
-                                rigidbody2.Hitbox.setPosition({transform2.position[0], transform2.position[1]});
-                                rigidbody2.Hitbox.setSize({rigidbody2.base_size[0] * transform2.scale[0], rigidbody2.base_size[1] * transform2.scale[1]});
-                                // Stop velocity in the collision direction
-                                rigidbody2.velocity[0] = 0.0f;
-                            }
-                        }
-                    }
-                } else {
-                    // They were already colliding at last position
-                    // Only resolve if at least one entity has moved
-                    if (entity1Moved || entity2Moved) {
-                        // Calculate rectangle boundaries
-                        float rect1Left = x1;
-                        float rect1Right = x1 + w1;
-                        float rect1Top = y1;
-                        float rect1Bottom = y1 + h1;
-
-                        float rect2Left = x2;
-                        float rect2Right = x2 + w2;
-                        float rect2Top = y2;
-                        float rect2Bottom = y2 + h2;
-
-                        // Calculate overlap
-                        float overlapLeft = rect1Right - rect2Left;
-                        float overlapRight = rect2Right - rect1Left;
-                        float overlapTop = rect1Bottom - rect2Top;
-                        float overlapBottom = rect2Bottom - rect1Top;
-
-                        // Find the minimum overlap (the axis of least penetration)
-                        float minOverlapX = std::min(overlapLeft, overlapRight);
-                        float minOverlapY = std::min(overlapTop, overlapBottom);
-
-                        float totalMass = rigidbody1.Mass + rigidbody2.Mass;
-                        if (totalMass > 0.0f) {
-                            float massRatio1 = rigidbody2.Mass / totalMass;
-                            float massRatio2 = rigidbody1.Mass / totalMass;
-
-                            // Prioritize vertical (Y-axis) collisions to prevent side clipping when falling
-                            if (minOverlapY > 0.0f && (minOverlapY <= minOverlapX || minOverlapX <= 0.0f)) {
-                                // Resolve collision on Y axis first
-                                float separation1 = 0.0f;
-                                float separation2 = 0.0f;
-
-                                if (overlapTop < overlapBottom) {
-                                    // entity1 is on top, push it up
-                                    separation1 = -minOverlapY * massRatio1;
-                                    separation2 = minOverlapY * massRatio2;
-                                } else {
-                                    // entity1 is on bottom, push it down
-                                    separation1 = minOverlapY * massRatio1;
-                                    separation2 = -minOverlapY * massRatio2;
-                                }
-
-                                // Only apply separation to entities that have moved
-                                if (entity1Moved && separation1 != 0.0f) {
-                                    transform1.position[1] += separation1;
-                                    // Update hitbox positions and scales to match transforms
-                                    rigidbody1.Hitbox.setPosition({transform1.position[0], transform1.position[1]});
-                                    rigidbody1.Hitbox.setSize({rigidbody1.base_size[0] * transform1.scale[0], rigidbody1.base_size[1] * transform1.scale[1]});
-                                    // Stop velocity only if collision is in the direction of movement
-                                    // If moving up (negative velocity) and being pushed down (positive separation), reset
-                                    // If moving down (positive velocity) and being pushed up (negative separation), reset
-                                    if ((rigidbody1.velocity[1] < 0.0f && separation1 > 0.0f) ||
-                                        (rigidbody1.velocity[1] > 0.0f && separation1 < 0.0f)) {
-                                        // If landing (moving down and being pushed up), reset jump
-                                        if (rigidbody1.velocity[1] > 0.0f && separation1 < 0.0f) {
-                                            jump_system.reset_jump(entity1);
-                                        }
-                                        rigidbody1.velocity[1] = 0.0f;
-                                    }
-                                }
-
-                                if (entity2Moved && separation2 != 0.0f) {
-                                    transform2.position[1] += separation2;
-                                    // Update hitbox positions and scales to match transforms
-                                    rigidbody2.Hitbox.setPosition({transform2.position[0], transform2.position[1]});
-                                    rigidbody2.Hitbox.setSize({rigidbody2.base_size[0] * transform2.scale[0], rigidbody2.base_size[1] * transform2.scale[1]});
-                                    // Stop velocity only if collision is in the direction of movement
-                                    // If moving up (negative velocity) and being pushed down (positive separation), reset
-                                    // If moving down (positive velocity) and being pushed up (negative separation), reset
-                                    if ((rigidbody2.velocity[1] < 0.0f && separation2 > 0.0f) ||
-                                        (rigidbody2.velocity[1] > 0.0f && separation2 < 0.0f)) {
-                                        // If landing (moving down and being pushed up), reset jump
-                                        if (rigidbody2.velocity[1] > 0.0f && separation2 < 0.0f) {
-                                            jump_system.reset_jump(entity2);
-                                        }
-                                        rigidbody2.velocity[1] = 0.0f;
-                                    }
-                                }
-                            } else if (minOverlapX > 0.0f) {
-                                // Resolve collision on X axis (only if Y-axis wasn't resolved)
-                                float separation1 = 0.0f;
-                                float separation2 = 0.0f;
-
-                                if (overlapLeft < overlapRight) {
-                                    // entity1 is on the left, push it left
-                                    separation1 = -minOverlapX * massRatio1;
-                                    separation2 = minOverlapX * massRatio2;
-                                } else {
-                                    // entity1 is on the right, push it right
-                                    separation1 = minOverlapX * massRatio1;
-                                    separation2 = -minOverlapX * massRatio2;
-                                }
-
-                                // Only apply separation to entities that have moved
-                                if (entity1Moved && separation1 != 0.0f) {
-                                    transform1.position[0] += separation1;
-                                    // Update hitbox positions and scales to match transforms
-                                    rigidbody1.Hitbox.setPosition({transform1.position[0], transform1.position[1]});
-                                    rigidbody1.Hitbox.setSize({rigidbody1.base_size[0] * transform1.scale[0], rigidbody1.base_size[1] * transform1.scale[1]});
-                                    // Stop velocity in the collision direction
-                                    rigidbody1.velocity[0] = 0.0f;
-                                }
-
-                                if (entity2Moved && separation2 != 0.0f) {
-                                    transform2.position[0] += separation2;
-                                    // Update hitbox positions and scales to match transforms
-                                    rigidbody2.Hitbox.setPosition({transform2.position[0], transform2.position[1]});
-                                    rigidbody2.Hitbox.setSize({rigidbody2.base_size[0] * transform2.scale[0], rigidbody2.base_size[1] * transform2.scale[1]});
-                                    // Stop velocity in the collision direction
-                                    rigidbody2.velocity[0] = 0.0f;
-                                }
-                            }
-                        }
-                    }
+                    // Just met, so the one that moved further takes more too
+                    float moveMag1 = std::hypot(x1 - lastX1, y1 - lastY1);
+                    float moveMag2 = std::hypot(x2 - lastX2, y2 - lastY2);
+                    share1 *= moveMag1 / (moveMag1 + moveMag2);
+                    share2 *= moveMag2 / (moveMag1 + moveMag2);
                 }
+            }
+
+            int axis = alongY ? 1 : 0;
+            if (share1 != 0.0f) {
+                separate(entity1, transform1, rigidbody1, axis, -push * share1);
+            }
+            if (share2 != 0.0f) {
+                separate(entity2, transform2, rigidbody2, axis, push * share2);
             }
         }
     }
